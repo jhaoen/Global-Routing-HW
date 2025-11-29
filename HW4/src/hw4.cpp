@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -11,11 +13,44 @@
 #include <numeric>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 using namespace std;
+
+// Profiler utility classes
+class Profiler {
+  unordered_map<string, double> time_map_;
+
+public:
+  static Profiler &instance() {
+    static Profiler inst;
+    return inst;
+  }
+  void addTime(const string &name, double ms) { time_map_[name] += ms; }
+  void report() const {
+    cerr << "\n===== Profiling Report =====\n";
+    for (const auto &kv : time_map_) {
+      cerr << kv.first << " : " << kv.second << " ms\n";
+    }
+  }
+};
+
+class ScopedTimer {
+  string name_;
+  std::chrono::high_resolution_clock::time_point start_;
+
+public:
+  explicit ScopedTimer(const string &name)
+      : name_(name), start_(std::chrono::high_resolution_clock::now()) {}
+  ~ScopedTimer() {
+    auto end = std::chrono::high_resolution_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(end - start_).count();
+    Profiler::instance().addTime(name_, ms);
+  }
+};
 
 struct Pin {
   string name;
@@ -205,7 +240,7 @@ private:
     return y >= 0 && y < NUM_ROW && x >= 0 && x < NUM_COL;
   }
 
-  const int MAX_ITER = 10;
+  const int MAX_ITER = 20;
   int NUM_ROW, NUM_COL;
   int VERTICAL_CAP, HORIZONTAL_CAP;
   vector<vector<Channel>> horizontal_edges;
@@ -218,6 +253,13 @@ private:
   vector<vector<pair<int, int>>> predecessor_A_start;
   vector<vector<bool>> marked;
   vector<vector<double>> g_cost;
+
+  // === Timestamp buffers for optimized search ===
+  vector<double> g_cost_buf; // flattened grid, size NUM_ROW*NUM_COL
+  vector<pair<int, int>> pred_buf;
+  vector<uint32_t> closed_stamp;
+  vector<uint32_t> cost_stamp;
+  uint32_t stamp = 1;
 
   void buildGridGraph();
   void buildPinCountGrid();
@@ -482,7 +524,7 @@ double GlobalRouter::getMaxCongestionValue() {
   return maxCongestionValue;
 }
 int GlobalRouter::computeWireLength() {
-
+  ScopedTimer timer(__func__);
   int wl = 0;
   for (const auto &net : nets) {
     wl += net.route_segment.size() - 1;
@@ -490,7 +532,7 @@ int GlobalRouter::computeWireLength() {
   return wl;
 }
 void GlobalRouter::buildPinCountGrid() {
-
+  ScopedTimer timer(__func__);
   vector<vector<int>> pin_count_grid(NUM_ROW, vector<int>(NUM_COL, 0));
 
   for (const auto &net : nets) {
@@ -510,6 +552,7 @@ void GlobalRouter::buildPinCountGrid() {
   }
 }
 void GlobalRouter::buildGridGraph() {
+  ScopedTimer timer(__func__);
   horizontal_edges.resize(NUM_ROW);
   vertical_edges.resize(NUM_ROW - 1);
 
@@ -522,9 +565,20 @@ void GlobalRouter::buildGridGraph() {
   for (int x = 0; x < NUM_ROW - 1; x++) {
     vertical_edges[x].resize(NUM_COL, Channel(VERTICAL_CAP));
   }
+
+  g_cost.resize(NUM_ROW, vector<double>(NUM_COL));
+  marked.resize(NUM_ROW, vector<bool>(NUM_COL));
+  predecessor_A_start.resize(NUM_ROW, vector<pair<int, int>>(NUM_COL));
+
+  // allocate timestamp buffers once
+  int gridN = NUM_ROW * NUM_COL;
+  g_cost_buf.resize(gridN);
+  pred_buf.resize(gridN);
+  closed_stamp.assign(gridN, 0);
+  cost_stamp.assign(gridN, 0);
 }
 void GlobalRouter::parseInput(const string &in_file) {
-
+  ScopedTimer timer(__func__);
   FILE *f = fopen(in_file.c_str(), "rb");
   if (!f) {
     cerr << "Error opening file: " << in_file << endl;
@@ -701,7 +755,7 @@ void GlobalRouter::sortNetByBBoxSize(vector<int> &net_order) {
   });
 }
 bool GlobalRouter::monotonicRouting(Net &net, int iter) {
-
+  ScopedTimer timer(__func__);
   net.route_segment.clear();
 
   int start_x, start_y, target_x, target_y;
@@ -873,122 +927,100 @@ void GlobalRouter::ripUpReroute(const vector<int> &overflow_nets, int iter) {
   }
 }
 void GlobalRouter::AStarSearch(Net &net, int iter) {
+  ScopedTimer timer(__func__);
 
-  struct Node {
-    Node(int x, int y, double g, int h) : x(x), y(y), g(g), h(h) {}
-    int x, y;
-    double g;
-    int h;
-    double f() const { return g + h; } // f(n) = g(n) + h(n)
-  };
-
-  const int start_x = net.pins[0].x;
-  const int start_y = net.pins[0].y;
-  const int target_x = net.pins[1].x;
-  const int target_y = net.pins[1].y;
+  const int sx = net.pins[0].x;
+  const int sy = net.pins[0].y;
+  const int tx = net.pins[1].x;
+  const int ty = net.pins[1].y;
 
   auto heuristic = [&](int x, int y) -> int {
-    return max(abs(target_x - x), abs(target_y - y));
+    return max(abs(tx - x), abs(ty - y));
   };
-
-  auto getEdgeCost = [&](int from_x, int from_y, int to_x, int to_y) -> double {
-    if (from_y == to_y) { // horizontal edge
-      int c = min(from_x, to_x);
-      return horizontal_edges[from_y][c].computeCost(iter);
-    } else { // vertical edge
-      int r = min(from_y, to_y);
-      return vertical_edges[r][from_x].computeCost(iter);
+  auto edgeCost = [&](int x1, int y1, int x2, int y2) -> double {
+    if (y1 == y2) {
+      return horizontal_edges[y1][min(x1, x2)].computeCost(iter);
+    } else {
+      return vertical_edges[min(y1, y2)][x1].computeCost(iter);
     }
   };
 
-  auto cmp = [](const Node &lhs, const Node &rhs) {
-    double lhs_f = lhs.f();
-    double rhs_f = rhs.f();
-    if (abs(lhs_f - rhs_f) < 1e-9)
-      return lhs.g > rhs.g;
-    return lhs_f > rhs_f;
+  ++stamp;
+  uint32_t S = stamp;
+  auto idx1D = [&](int x, int y) { return y * NUM_COL + x; };
+
+  int si = idx1D(sx, sy);
+  g_cost_buf[si] = 0.0;
+  cost_stamp[si] = S;
+
+  struct Node {
+    int x, y;
+    double g;
+    int h;
+    double f() const { return g + h; }
   };
-
+  auto cmp = [](const Node &a, const Node &b) {
+    double af = a.f(), bf = b.f();
+    return (abs(af - bf) < 1e-9) ? a.g > b.g : af > bf;
+  };
   priority_queue<Node, vector<Node>, decltype(cmp)> Q(cmp);
+  Q.push({sx, sy, 0.0, heuristic(sx, sy)});
 
-  g_cost.assign(NUM_ROW,
-                vector<double>(NUM_COL, numeric_limits<double>::infinity()));
-  marked.assign(NUM_ROW, vector<bool>(NUM_COL, false));
-
-  predecessor_A_start.assign(NUM_ROW,
-                             vector<pair<int, int>>(NUM_COL, {-1, -1}));
-
-  Node start(start_x, start_y, 0.0, heuristic(start_x, start_y));
-  g_cost[start_y][start_x] = 0.0;
-  Q.push(start);
-
-  constexpr array<pair<int, int>, 4> directions{
-      pair<int, int>{1, 0}, {-1, 0}, {0, 1}, {0, -1}}; // N S E W
+  constexpr array<pair<int, int>, 4> DIR{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
 
   while (!Q.empty()) {
-    Node current = Q.top();
+    Node cur = Q.top();
     Q.pop();
-
-    if (marked[current.y][current.x])
+    int ci = idx1D(cur.x, cur.y);
+    if (closed_stamp[ci] == S)
       continue;
+    closed_stamp[ci] = S;
 
-    marked[current.y][current.x] = true;
-
-    if (current.x == target_x && current.y == target_y) {
-
+    if (cur.x == tx && cur.y == ty) {
       vector<pair<int, int>> path;
-      int x = current.x;
-      int y = current.y;
-
-      // 從目標回溯到起點
-      while (x != -1 && y != -1) {
+      for (int x = tx, y = ty;;) {
         path.push_back({x, y});
-        if (x == start_x && y == start_y) {
-          break; // 到達起點
-        }
-        pair<int, int> prev = predecessor_A_start[y][x];
+        if (x == sx && y == sy)
+          break;
+        auto prev = pred_buf[idx1D(x, y)];
         x = prev.first;
         y = prev.second;
       }
-
       reverse(path.begin(), path.end());
-      net.route_segment = path;
+      net.route_segment.swap(path);
 
-      // update channel demand
-      for (size_t i = 0; i < net.route_segment.size() - 1; i++) {
-        int curr_x = net.route_segment[i].first;
-        int curr_y = net.route_segment[i].second;
-        int next_x = net.route_segment[i + 1].first;
-        int next_y = net.route_segment[i + 1].second;
-
-        if (curr_y == next_y) { // horizontal move
-          int c = min(curr_x, next_x);
-          horizontal_edges[curr_y][c].addNet(net.id);
-        } else { // vertical move
-          int r = min(curr_y, next_y);
-          vertical_edges[r][curr_x].addNet(net.id);
+      // update demand
+      for (size_t i = 0; i + 1 < net.route_segment.size(); ++i) {
+        int x1 = net.route_segment[i].first;
+        int y1 = net.route_segment[i].second;
+        int x2 = net.route_segment[i + 1].first;
+        int y2 = net.route_segment[i + 1].second;
+        if (y1 == y2) {
+          horizontal_edges[y1][min(x1, x2)].addNet(net.id);
+        } else {
+          vertical_edges[min(y1, y2)][x1].addNet(net.id);
         }
       }
       return;
     }
 
-    // find neighbors
-    for (const auto &dir : directions) {
-      int next_x = current.x + dir.first;
-      int next_y = current.y + dir.second;
-
-      if (!inGrid(next_x, next_y) || marked[next_y][next_x])
+    for (auto [dx, dy] : DIR) {
+      int nx = cur.x + dx;
+      int ny = cur.y + dy;
+      if (!inGrid(nx, ny))
+        continue;
+      int ni = idx1D(nx, ny);
+      if (closed_stamp[ni] == S)
         continue;
 
-      double edge_cost = getEdgeCost(current.x, current.y, next_x, next_y);
-      double new_g = current.g + edge_cost;
-
-      if (new_g < g_cost[next_y][next_x]) {
-        g_cost[next_y][next_x] = new_g;
-        predecessor_A_start[next_y][next_x] = {current.x, current.y};
-        int h = heuristic(next_x, next_y);
-        Node next(next_x, next_y, new_g, h);
-        Q.push(next);
+      double new_g = cur.g + edgeCost(cur.x, cur.y, nx, ny);
+      double old_g = (cost_stamp[ni] == S) ? g_cost_buf[ni]
+                                           : numeric_limits<double>::infinity();
+      if (new_g < old_g) {
+        g_cost_buf[ni] = new_g;
+        cost_stamp[ni] = S;
+        pred_buf[ni] = {cur.x, cur.y};
+        Q.push({nx, ny, new_g, heuristic(nx, ny)});
       }
     }
   }
@@ -1015,8 +1047,8 @@ int GlobalRouter::checkOverflow() {
 }
 
 void GlobalRouter::solveCongestion(int iter) {
-
-  const int NUM_INTERVALS = 30;
+  ScopedTimer timer(__func__);
+  const int NUM_INTERVALS = 10;
   vector<vector<EdgeInfo>> edge_in_interval =
       getCongestionEdgesByInterval(NUM_INTERVALS);
 
@@ -1028,7 +1060,7 @@ void GlobalRouter::solveCongestion(int iter) {
   }
 }
 void GlobalRouter::route() {
-
+  ScopedTimer timer(__func__);
   buildGridGraph();
   buildPinCountGrid();
   vector<int> net_order(nets.size());
@@ -1040,6 +1072,10 @@ void GlobalRouter::route() {
     Net &net = nets[idx];
     AStarSearch(net, 1);
   }
+
+  cout << "=====================\n";
+  cout << "best HPWL : " << computeWireLength() << endl;
+  cout << "=====================\n";
 
   int iteration = 2;
   int overflowCount = checkOverflow();
@@ -1065,6 +1101,8 @@ int main(int argc, char *argv[]) {
   router.writeFile(OUT_FILE);
 
   cout << "Routing completed." << endl;
+
+  Profiler::instance().report();
 
   return 0;
 }
