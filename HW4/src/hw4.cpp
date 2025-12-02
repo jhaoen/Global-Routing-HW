@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -62,27 +64,28 @@ struct Net {
   int id;
   string name;
   vector<Pin> pins;
-  vector<pair<int, int>> route_segment;
+  vector<pair<int, int>> path;
 
   vector<array<pair<int, int>, 2>> transformToSegment() const {
+
     vector<array<pair<int, int>, 2>> segments;
 
-    if (route_segment.size() <= 1) {
+    if (path.size() <= 1) {
       return segments;
     }
 
     vector<pair<int, int>> turning_points;
-    turning_points.push_back(route_segment[0]);
+    turning_points.push_back(path[0]);
 
-    for (size_t i = 1; i < route_segment.size(); i++) {
-      if (i == route_segment.size() - 1) {
-        turning_points.push_back(route_segment[i]);
+    for (size_t i = 1; i < path.size(); i++) {
+      if (i == path.size() - 1) {
+        turning_points.push_back(path[i]);
       } else {
         // 檢查是否為轉折點
-        int prev_x = route_segment[i].first - route_segment[i - 1].first;
-        int prev_y = route_segment[i].second - route_segment[i - 1].second;
-        int next_x = route_segment[i + 1].first - route_segment[i].first;
-        int next_y = route_segment[i + 1].second - route_segment[i].second;
+        int prev_x = path[i].first - path[i - 1].first;
+        int prev_y = path[i].second - path[i - 1].second;
+        int next_x = path[i + 1].first - path[i].first;
+        int next_y = path[i + 1].second - path[i].second;
 
         bool prev_horizontal = (prev_y == 0 && prev_x != 0);
         bool prev_vertical = (prev_x == 0 && prev_y != 0);
@@ -91,7 +94,7 @@ struct Net {
 
         if ((prev_horizontal && next_vertical) ||
             (prev_vertical && next_horizontal)) {
-          turning_points.push_back(route_segment[i]);
+          turning_points.push_back(path[i]);
         }
       }
     }
@@ -105,6 +108,24 @@ struct Net {
     }
 
     return segments;
+  }
+
+  bool hasDuplicate() const {
+    if (path.size() < 2)
+      return false;
+
+    // 檢查節點是否重覆
+    unordered_set<uint64_t> seen_node;
+    auto packNode = [](int x, int y) {
+      return (static_cast<uint64_t>(x) << 32) | static_cast<uint32_t>(y);
+    };
+    for (const auto &pt : path) {
+      uint64_t k = packNode(pt.first, pt.second);
+      if (!seen_node.insert(k).second)
+        return true;
+    }
+
+    return false;
   }
 };
 
@@ -243,8 +264,8 @@ private:
   const int MAX_ITER = 20;
   int NUM_ROW, NUM_COL;
   int VERTICAL_CAP, HORIZONTAL_CAP;
-  vector<vector<Channel>> horizontal_edges;
-  vector<vector<Channel>> vertical_edges;
+  vector<vector<Channel>> horizontal_edges; // (NUM_ROW, NUM_COL-1)
+  vector<vector<Channel>> vertical_edges;   // (NUM_ROW-1, NUM_COL)
   vector<vector<int>> prefix_sum;
   vector<Net> nets;
   vector<Pin> pins;
@@ -268,17 +289,28 @@ private:
   void AStarSearch(Net &net, int iter);
   void ripUpNet(Net &net);
   void ripUpReroute(const vector<int> &overflow_nets, int iter);
+  void solveCongestion(int iter);
+  void processCongestionEdge(const vector<EdgeInfo> &seeds, int iter);
+  void refineWireLength();
+  void H_EdgeShifting(Net &net);
+  void V_EdgeShifting(Net &net);
+  void insertIntermediatePoints(vector<pair<int, int>> &path);
+  void removeDuplicateNodes(vector<pair<int, int>> &path);
+
+  int computeNetHPWL(const Net &net);
+  int computeNetPathLen(const Net &net);
+  bool wouldOverflowIfAddPath(const Net &net,
+                              const vector<pair<int, int>> &path);
   int computeWireLength();
+  int checkOverflow();
+
   double getMaxCongestionValue();
   double computeAvgCong(const vector<EdgeInfo> &edges);
 
-  void solveCongestion(int iter);
-  vector<vector<EdgeInfo>> getCongestionEdgesByInterval(int num_intervals);
-  void processCongestionEdge(const vector<EdgeInfo> &seeds, int iter);
-
-  CongestionRegion expandRegion(const EdgeInfo &edge, double lower_bound);
   bool monotonicRouting(Net &net, int iter);
-  int checkOverflow();
+
+  vector<vector<EdgeInfo>> getCongestionEdgesByInterval(int num_intervals);
+  CongestionRegion expandRegion(const EdgeInfo &edge, double lower_bound);
 };
 
 double GlobalRouter::computeAvgCong(const vector<EdgeInfo> &edges) {
@@ -432,7 +464,6 @@ CongestionRegion GlobalRouter::expandRegion(const EdgeInfo &edge,
 
   return region;
 }
-
 vector<vector<EdgeInfo>>
 GlobalRouter::getCongestionEdgesByInterval(int num_intervals) {
 
@@ -475,7 +506,6 @@ GlobalRouter::getCongestionEdgesByInterval(int num_intervals) {
 
   return edges_in_interval;
 }
-
 void GlobalRouter::processCongestionEdge(const vector<EdgeInfo> &seeds,
                                          int iter) {
 
@@ -500,7 +530,6 @@ void GlobalRouter::processCongestionEdge(const vector<EdgeInfo> &seeds,
     ripUpReroute(nets_in_region, iter);
   }
 }
-
 double GlobalRouter::getMaxCongestionValue() {
 
   double maxCongestionValue = 0;
@@ -523,13 +552,59 @@ double GlobalRouter::getMaxCongestionValue() {
 
   return maxCongestionValue;
 }
-int GlobalRouter::computeWireLength() {
-  ScopedTimer timer(__func__);
+int GlobalRouter::computeNetHPWL(const Net &net) {
+
+  int min_x = net.pins[0].x, max_x = net.pins[0].x;
+  int min_y = net.pins[0].y, max_y = net.pins[0].y;
+  for (const auto &p : net.pins) {
+    min_x = min(min_x, p.x);
+    max_x = max(max_x, p.x);
+    min_y = min(min_y, p.y);
+    max_y = max(max_y, p.y);
+  }
+  return (max_x - min_x) + (max_y - min_y);
+}
+
+int GlobalRouter::computeNetPathLen(const Net &net) {
   int wl = 0;
-  for (const auto &net : nets) {
-    wl += net.route_segment.size() - 1;
+  auto segs = net.transformToSegment();
+  for (const auto &seg : segs) {
+    wl += abs(seg[1].first - seg[0].first) + abs(seg[1].second - seg[0].second);
   }
   return wl;
+}
+
+bool GlobalRouter::wouldOverflowIfAddPath(const Net &net,
+                                          const vector<pair<int, int>> &path) {
+  if (path.size() < 2)
+    return false;
+  for (size_t i = 0; i + 1 < path.size(); ++i) {
+    auto [x1, y1] = path[i];
+    auto [x2, y2] = path[i + 1];
+    if (y1 == y2) {
+      int c = min(x1, x2);
+      if (horizontal_edges[y1][c].getUsage() + 1 >
+          horizontal_edges[y1][c].getCapacity())
+        return true;
+    } else if (x1 == x2) {
+      int r = min(y1, y2);
+      if (vertical_edges[r][x1].getUsage() + 1 >
+          vertical_edges[r][x1].getCapacity())
+        return true;
+    } else {
+      // 出現非水平/垂直 segment 視為不合法
+      return true;
+    }
+  }
+  return false;
+}
+int GlobalRouter::computeWireLength() {
+  ScopedTimer timer(__func__);
+  long long wl = 0;
+  for (const auto &net : nets) {
+    wl += computeNetPathLen(net);
+  }
+  return static_cast<int>(wl);
 }
 void GlobalRouter::buildPinCountGrid() {
   ScopedTimer timer(__func__);
@@ -676,7 +751,6 @@ void GlobalRouter::writeFile(const string &out_file) {
   for (auto &net : nets) {
 
     ofs << "Net " << net.name << "\n";
-
     vector<array<pair<int, int>, 2>> segments = net.transformToSegment();
 
     // 輸出每個線段
@@ -756,7 +830,7 @@ void GlobalRouter::sortNetByBBoxSize(vector<int> &net_order) {
 }
 bool GlobalRouter::monotonicRouting(Net &net, int iter) {
   ScopedTimer timer(__func__);
-  net.route_segment.clear();
+  net.path.clear();
 
   int start_x, start_y, target_x, target_y;
 
@@ -876,7 +950,7 @@ bool GlobalRouter::monotonicRouting(Net &net, int iter) {
 
   reverse(path.begin(), path.end());
 
-  net.route_segment = path;
+  net.path = path;
 
   // update usage
   for (size_t i = 0; i + 1 < path.size(); i++) {
@@ -897,7 +971,7 @@ bool GlobalRouter::monotonicRouting(Net &net, int iter) {
   return false;
 }
 void GlobalRouter::ripUpNet(Net &net) {
-  const auto &path = net.route_segment;
+  const auto &path = net.path;
   if (path.size() < 2)
     return;
 
@@ -987,14 +1061,14 @@ void GlobalRouter::AStarSearch(Net &net, int iter) {
         y = prev.second;
       }
       reverse(path.begin(), path.end());
-      net.route_segment.swap(path);
+      net.path.swap(path);
 
       // update demand
-      for (size_t i = 0; i + 1 < net.route_segment.size(); ++i) {
-        int x1 = net.route_segment[i].first;
-        int y1 = net.route_segment[i].second;
-        int x2 = net.route_segment[i + 1].first;
-        int y2 = net.route_segment[i + 1].second;
+      for (size_t i = 0; i + 1 < net.path.size(); ++i) {
+        int x1 = net.path[i].first;
+        int y1 = net.path[i].second;
+        int x2 = net.path[i + 1].first;
+        int y2 = net.path[i + 1].second;
         if (y1 == y2) {
           horizontal_edges[y1][min(x1, x2)].addNet(net.id);
         } else {
@@ -1045,7 +1119,6 @@ int GlobalRouter::checkOverflow() {
 
   return count;
 }
-
 void GlobalRouter::solveCongestion(int iter) {
   ScopedTimer timer(__func__);
   const int NUM_INTERVALS = 10;
@@ -1060,6 +1133,7 @@ void GlobalRouter::solveCongestion(int iter) {
   }
 }
 void GlobalRouter::route() {
+
   ScopedTimer timer(__func__);
   buildGridGraph();
   buildPinCountGrid();
@@ -1073,10 +1147,11 @@ void GlobalRouter::route() {
     AStarSearch(net, 1);
   }
 
-  cout << "=====================\n";
-  cout << "best HPWL : " << computeWireLength() << endl;
-  cout << "=====================\n";
+  cout << "====================================\n";
+  cout << "best wire length : " << computeWireLength() << endl;
+  cout << "====================================\n";
 
+  // solve overflow
   int iteration = 2;
   int overflowCount = checkOverflow();
   while (overflowCount > 0 && iteration++ < MAX_ITER) {
@@ -1084,8 +1159,343 @@ void GlobalRouter::route() {
     solveCongestion(iteration);
     overflowCount = checkOverflow();
   }
+
+  int baseline_wl = computeWireLength();
+  cout << "====================================\n";
+  cout << "current wire length : " << baseline_wl << endl;
+  cout << "====================================\n";
+
+  // try to reduce wire length
+  refineWireLength();
+
+  int refine_wl = computeWireLength();
+  cout << "====================================\n";
+  cout << "refined wire length : " << refine_wl << endl;
+  cout << "====================================\n";
 }
 
+void GlobalRouter::insertIntermediatePoints(vector<pair<int, int>> &path) {
+
+  if (path.size() < 2)
+    return;
+
+  vector<pair<int, int>> fixed;
+  fixed.reserve(path.size() * 2);
+  auto pushUniq = [&](int x, int y) {
+    if (fixed.empty() || fixed.back().first != x || fixed.back().second != y)
+      fixed.emplace_back(x, y);
+  };
+
+  for (size_t i = 0; i + 1 < path.size(); ++i) {
+
+    auto [x1, y1] = path[i];
+    auto [x2, y2] = path[i + 1];
+
+    pushUniq(x1, y1);
+
+    if (x1 == x2) {
+      int step = (y2 > y1) ? 1 : -1;
+      for (int y = y1 + step; y != y2; y += step)
+        pushUniq(x1, y);
+    } else if (y1 == y2) {
+      int step = (x2 > x1) ? 1 : -1;
+      for (int x = x1 + step; x != x2; x += step)
+        pushUniq(x, y1);
+    } else {
+      int step_x = (x2 > x1) ? 1 : -1;
+      for (int x = x1 + step_x; x != x2; x += step_x)
+        pushUniq(x, y1);
+
+      pushUniq(x2, y1);
+
+      int step_y = (y2 > y1) ? 1 : -1;
+      for (int y = y1 + step_y; y != y2; y += step_y)
+        pushUniq(x2, y);
+    }
+  }
+
+  pushUniq(path.back().first, path.back().second);
+  path.swap(fixed);
+}
+
+void GlobalRouter::removeDuplicateNodes(vector<pair<int, int>> &path) {
+  vector<pair<int, int>> cleaned;
+  cleaned.reserve(path.size());
+  for (const auto &p : path) {
+    if (cleaned.empty() || cleaned.back() != p)
+      cleaned.emplace_back(p);
+  }
+  path.swap(cleaned);
+}
+
+void GlobalRouter::V_EdgeShifting(Net &net) {
+
+  if (net.path.size() < 3)
+    return;
+
+  int tx = net.path.back().first;
+  const vector<array<pair<int, int>, 2>> &segs = net.transformToSegment();
+
+  for (size_t s = 0; s < segs.size(); ++s) {
+    auto p0 = segs[s][0];
+    auto p1 = segs[s][1];
+    if (p0.first != p1.first)
+      continue; // skip horizontal edge
+
+    int x = p0.first;
+    int yB = min(p0.second, p1.second);
+    int yT = max(p0.second, p1.second);
+
+    int dx = (tx > x) ? 1 : (tx < x ? -1 : 0);
+    if (dx == 0)
+      continue;
+
+    int best_x = x;
+    int best_dl = 0;
+    int k = 1;
+    int newX = x + dx;
+
+    while (newX >= 0 && newX < NUM_COL - 1) {
+      // capacity check on vertical and crossing horizontals
+      bool ok = true;
+      for (int y = yB; y < yT; ++y) {
+        if (vertical_edges[y][newX].getUsage() + 1 >
+            vertical_edges[y][newX].getCapacity()) {
+          ok = false;
+          break;
+        }
+        if (horizontal_edges[y][min(x, newX)].isOverflow()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok)
+        break;
+
+      // compute delta length
+      auto prev = (s == 0) ? p0 : segs[s - 1][0];
+      auto next = (s + 1 == segs.size()) ? p1 : segs[s + 1][1];
+      int dL = abs(newX - prev.first) + abs(newX - next.first) -
+               (abs(x - prev.first) + abs(x - next.first));
+
+      if (dL < best_dl) {
+        best_dl = dL;
+        best_x = newX;
+      }
+
+      ++k;
+      newX = x + k * dx;
+    }
+
+    if (best_x == x)
+      continue;
+
+    ripUpNet(net);
+
+    // update x-coordinate
+    for (auto &pt : net.path)
+      if (pt.first == x && pt.second >= yB && pt.second <= yT)
+        pt.first = best_x;
+
+    // remove duplicate nodes
+    removeDuplicateNodes(net.path);
+
+    // insert intermediate points
+    insertIntermediatePoints(net.path);
+
+    if (net.hasDuplicate()) {
+      cout << "d";
+    }
+
+    // re-add rest of path demand
+    for (size_t i = 0; i + 1 < net.path.size(); ++i) {
+      auto [x1, y1] = net.path[i];
+      auto [x2, y2] = net.path[i + 1];
+      if (y1 == y2) {
+        int hc = min(x1, x2);
+        // if (hc >= horizontal_edges[y1].size()) {
+        //   cout << "a";
+        // }
+        horizontal_edges[y1][hc].addNet(net.id);
+      } else if (x1 == x2) {
+        int vc_r = min(y1, y2);
+        // if (vc_r >= vertical_edges.size()) {
+        //   cout << "A";
+        // }
+        vertical_edges[vc_r][x1].addNet(net.id);
+      } else {
+        cerr << "invalid segment !!!" << endl;
+        exit(1);
+      }
+    }
+  }
+}
+void GlobalRouter::H_EdgeShifting(Net &net) {
+
+  if (net.path.size() < 3)
+    return;
+
+  int ty = net.pins[1].y;
+
+  const vector<array<pair<int, int>, 2>> &segs = net.transformToSegment();
+
+  for (size_t s = 0; s < segs.size(); ++s) {
+    auto p0 = segs[s][0];
+    auto p1 = segs[s][1];
+    if (p0.second != p1.second)
+      continue; // skip vertical edge
+
+    int y = p0.second;
+    int xL = min(p0.first, p1.first);
+    int xR = max(p0.first, p1.first);
+
+    int dy = (ty > y) ? 1 : (ty < y ? -1 : 0);
+    if (dy == 0)
+      continue;
+
+    int k = 1;
+    int best_y = y;
+    int best_dl = 0;
+    int newY = y + k * dy;
+    while (newY >= 0 && newY < NUM_ROW - 1) {
+      // check overflow
+      bool ok = true;
+      for (int x = xL; x < xR; ++x) {
+        if (horizontal_edges[newY][x].getUsage() + 1 >
+            horizontal_edges[newY][x].getCapacity()) {
+          ok = false;
+          break;
+        }
+        if (vertical_edges[min(y, newY)][x].isOverflow()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok)
+        break;
+
+      // compute ΔL
+      auto prev = (s == 0) ? p0 : segs[s - 1][0];
+      auto next = (s + 1 == segs.size()) ? p1 : segs[s + 1][1];
+      int dL = abs(newY - prev.second) + abs(newY - next.second) -
+               (abs(y - prev.second) + abs(y - next.second));
+
+      if (dL < best_dl) {
+        best_dl = dL;
+        best_y = newY;
+      }
+
+      ++k;
+      newY = y + k * dy;
+    }
+
+    if (best_y == y)
+      continue;
+
+    ripUpNet(net);
+
+    // update new y-coordinate
+    for (auto &pt : net.path) {
+      if (pt.second == y && pt.first >= xL && pt.first <= xR) {
+        pt.second = best_y;
+      }
+    }
+
+    // remove duplicate nodes
+    removeDuplicateNodes(net.path);
+
+    // insert intermediate points
+    insertIntermediatePoints(net.path);
+
+    if (net.hasDuplicate()) {
+      cout << "d";
+    }
+    // add net to channel
+    for (size_t i = 0; i + 1 < net.path.size(); ++i) {
+      auto [x1, y1] = net.path[i];
+      auto [x2, y2] = net.path[i + 1];
+      if (y1 == y2) {
+        int hc = min(x1, x2);
+        // if (hc >= horizontal_edges[y1].size()) {
+        //   cout << "a";
+        // }
+        horizontal_edges[y1][hc].addNet(net.id);
+      } else if (x1 == x2) {
+        int vc_r = min(y1, y2);
+        // if (vc_r >= vertical_edges.size()) {
+        //   cout << "A";
+        // }
+        vertical_edges[vc_r][x1].addNet(net.id);
+      } else {
+        cerr << "invalid segment !!!" << endl;
+        exit(1);
+      }
+    }
+  }
+}
+void GlobalRouter::refineWireLength() {
+
+  ScopedTimer timer(__func__);
+
+  //   for (Net &net : this->nets) {
+  //     H_EdgeShifting(net);
+  //     V_EdgeShifting(net);
+  //   }
+
+  struct Cand {
+    int id;
+    int slack;
+  };
+  vector<Cand> cands;
+
+  for (size_t i = 0; i < nets.size(); ++i) {
+    const Net &net = nets[i];
+    if (net.path.size() < 2 || net.pins.size() < 2)
+      continue;
+
+    int hpwl = computeNetHPWL(net);
+    int len = computeNetPathLen(net);
+    int slack = len - hpwl;
+    if (slack > 0) {
+      cands.push_back({static_cast<int>(i), slack});
+    }
+  }
+
+  sort(cands.begin(), cands.end(),
+       [](const Cand &a, const Cand &b) { return a.slack > b.slack; });
+
+  cout << "candidate size : " << cands.size() << endl;
+
+  for (const auto &c : cands) {
+    Net &net = nets[c.id];
+
+    vector<pair<int, int>> old_path = net.path;
+    int old_len = computeNetPathLen(net);
+
+    ripUpNet(net);
+
+    AStarSearch(net, 1);
+
+    int new_len = computeNetPathLen(net);
+
+    if (wouldOverflowIfAddPath(net, net.path) || new_len >= old_len) {
+      net.path = old_path;
+    }
+
+    const auto &final_path = net.path;
+    for (size_t i = 0; i + 1 < final_path.size(); ++i) {
+      auto [x1, y1] = final_path[i];
+      auto [x2, y2] = final_path[i + 1];
+      if (y1 == y2) {
+        int c = min(x1, x2);
+        horizontal_edges[y1][c].addNet(net.id);
+      } else {
+        int r = min(y1, y2);
+        vertical_edges[r][x1].addNet(net.id);
+      }
+    }
+  }
+}
 int main(int argc, char *argv[]) {
 
   if (argc != 3) {

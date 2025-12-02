@@ -1,4 +1,4 @@
-# HW2 Readme
+# HW4 Readme
 
 This document describes how to compile, run, and clean the project using the provided Makefile.
 
@@ -8,7 +8,7 @@ This document describes how to compile, run, and clean the project using the pro
 
 ## How to Compile
 
-To compile the source code, use the `make` command. This will create an executable file named `hw3` inside the `../bin/` directory.
+To compile the source code, use the `make` command. This will create an executable file named `hw4` inside the `../bin/` directory.
 
 ```bash
 make
