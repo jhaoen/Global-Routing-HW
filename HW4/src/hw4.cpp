@@ -200,10 +200,10 @@ public:
   double computeAdaptiveBaseCost(int iter) {
     return 1 - exp(-beta * exp(-(gemma * iter)));
   }
-  vector<int> getNets() {
-    vector<int> copy_net_ids;
-    copy_net_ids.assign(net_ids.begin(), net_ids.end());
-    return copy_net_ids;
+  void getNets(vector<int> &out) const {
+    out.clear();
+    out.reserve(net_ids.size());
+    out.insert(out.end(), net_ids.begin(), net_ids.end());
   }
 
   int getUsage() const { return usage; }
@@ -509,6 +509,10 @@ GlobalRouter::getCongestionEdgesByInterval(int num_intervals) {
 void GlobalRouter::processCongestionEdge(const vector<EdgeInfo> &seeds,
                                          int iter) {
 
+  // 暫存用的 nets 容器，重複使用以避免大量小型配置
+  vector<int> nets_in_edge_tmp;
+  nets_in_edge_tmp.reserve(32);
+
   for (const auto &seed : seeds) {
 
     CongestionRegion R = expandRegion(seed, seed.lower_bound);
@@ -520,8 +524,10 @@ void GlobalRouter::processCongestionEdge(const vector<EdgeInfo> &seeds,
       int y = edge.r;
       Channel &C =
           edge.is_horizontal ? horizontal_edges[y][x] : vertical_edges[y][x];
-      vector<int> nets_in_edge = C.getNets();
-      nets_set.insert(nets_in_edge.begin(), nets_in_edge.end());
+
+      nets_in_edge_tmp.clear();
+      C.getNets(nets_in_edge_tmp);
+      nets_set.insert(nets_in_edge_tmp.begin(), nets_in_edge_tmp.end());
     }
 
     // sort net in non-increasing order of bbox size
@@ -665,7 +671,8 @@ void GlobalRouter::parseInput(const string &in_file) {
   fseek(f, 0, SEEK_SET);
 
   vector<char> buffer(fileSize + 1);
-  fread(buffer.data(), 1, fileSize, f);
+  size_t bytesRead = fread(buffer.data(), 1, fileSize, f);
+  (void)bytesRead; // suppress unused warning
   fclose(f);
   buffer[fileSize] = '\0';
 
@@ -1033,9 +1040,15 @@ void GlobalRouter::AStarSearch(Net &net, int iter) {
     int h;
     double f() const { return g + h; }
   };
-  auto cmp = [](const Node &a, const Node &b) {
+  auto cmp = [&, tx, ty](const Node &a, const Node &b) {
     double af = a.f(), bf = b.f();
-    return (abs(af - bf) < 1e-9) ? a.g > b.g : af > bf;
+    if (abs(af - bf) < 1e-9) {
+      // breaking tie use manhattan distance
+      int a_manhattan = abs(tx - a.x) + abs(ty - a.y);
+      int b_manhattan = abs(tx - b.x) + abs(ty - b.y);
+      return a_manhattan != b_manhattan ? a_manhattan > b_manhattan : a.g > b.g;
+    }
+    return af > bf;
   };
   priority_queue<Node, vector<Node>, decltype(cmp)> Q(cmp);
   Q.push({sx, sy, 0.0, heuristic(sx, sy)});
@@ -1465,6 +1478,7 @@ void GlobalRouter::refineWireLength() {
        [](const Cand &a, const Cand &b) { return a.slack > b.slack; });
 
   cout << "candidate size : " << cands.size() << endl;
+  vector<Cand> new_cand;
 
   for (const auto &c : cands) {
     Net &net = nets[c.id];
@@ -1473,6 +1487,14 @@ void GlobalRouter::refineWireLength() {
     int old_len = computeNetPathLen(net);
 
     ripUpNet(net);
+
+    bool overflow = monotonicRouting(net, 1);
+    if (!overflow) {
+      int new_len = computeNetPathLen(net);
+      if (new_len < old_len && !wouldOverflowIfAddPath(net, net.path)) {
+        continue;
+      }
+    }
 
     AStarSearch(net, 1);
 
@@ -1512,7 +1534,7 @@ int main(int argc, char *argv[]) {
 
   cout << "Routing completed." << endl;
 
-  Profiler::instance().report();
+  // Profiler::instance().report();
 
   return 0;
 }
