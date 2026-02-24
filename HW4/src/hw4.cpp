@@ -7,10 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -250,10 +248,13 @@ struct CongestionRegion {
 
 class GlobalRouter {
 public:
-  GlobalRouter() {}
+  GlobalRouter() : last_iteration_time_(0.0) {}
   void parseInput(const string &in_file);
   void writeFile(const string &out_file);
   void route();
+  void setStartTime(std::chrono::high_resolution_clock::time_point start_time) {
+    start_time_ = start_time;
+  }
 
 private:
   inline bool inGrid(int x, int y) const {
@@ -261,7 +262,7 @@ private:
     return y >= 0 && y < NUM_ROW && x >= 0 && x < NUM_COL;
   }
 
-  const int MAX_ITER = 20;
+  const int MAX_ITER = 25;
   int NUM_ROW, NUM_COL;
   int VERTICAL_CAP, HORIZONTAL_CAP;
   vector<vector<Channel>> horizontal_edges; // (NUM_ROW, NUM_COL-1)
@@ -281,6 +282,13 @@ private:
   vector<uint32_t> closed_stamp;
   vector<uint32_t> cost_stamp;
   uint32_t stamp = 1;
+
+  // === Time management ===
+  std::chrono::high_resolution_clock::time_point start_time_;
+  static constexpr double TIME_LIMIT = 445.0;
+  double last_iteration_time_; // seconds
+  bool shouldStopDueToTimeLimit() const;
+  bool shouldStopBeforeNextIteration() const;
 
   void buildGridGraph();
   void buildPinCountGrid();
@@ -604,6 +612,30 @@ bool GlobalRouter::wouldOverflowIfAddPath(const Net &net,
   }
   return false;
 }
+bool GlobalRouter::shouldStopDueToTimeLimit() const {
+  auto current_time = std::chrono::high_resolution_clock::now();
+  auto elapsed =
+      std::chrono::duration<double>(current_time - start_time_).count();
+  return elapsed >= TIME_LIMIT;
+}
+
+bool GlobalRouter::shouldStopBeforeNextIteration() const {
+  auto current_time = std::chrono::high_resolution_clock::now();
+  auto elapsed =
+      std::chrono::duration<double>(current_time - start_time_).count();
+  double remaining_time = TIME_LIMIT - elapsed;
+
+  // If we haven't tracked any iteration time yet, use a conservative estimate
+  // Otherwise, check if remaining time is less than last iteration time
+  if (last_iteration_time_ <= 0.0) {
+    // For first iteration, use a conservative estimate (e.g., 5 seconds)
+    return remaining_time < 5.0;
+  }
+
+  // Stop if remaining time is less than last iteration time (with small buffer)
+  return remaining_time < last_iteration_time_ * 1.1; // 1.1x buffer for safety
+}
+
 int GlobalRouter::computeWireLength() {
   ScopedTimer timer(__func__);
   long long wl = 0;
@@ -1154,7 +1186,7 @@ void GlobalRouter::route() {
   iota(net_order.begin(), net_order.end(), 0);
   sortNetByPins(net_order);
 
-  // first iteration only minimize wore length
+  // first iteration only minimize wire length
   for (const auto &idx : net_order) {
     Net &net = nets[idx];
     AStarSearch(net, 1);
@@ -1167,11 +1199,28 @@ void GlobalRouter::route() {
   // solve overflow
   int iteration = 2;
   int overflowCount = checkOverflow();
+  bool writeNow = false;
   while (overflowCount > 0 && iteration++ < MAX_ITER) {
+
+    if (shouldStopBeforeNextIteration()) {
+      writeNow = true;
+      break;
+    }
+
+    auto iter_start = std::chrono::high_resolution_clock::now();
+
     cout << "overflow channel count : " << overflowCount << endl;
     solveCongestion(iteration);
     overflowCount = checkOverflow();
+
+    // Update last iteration time
+    auto iter_end = std::chrono::high_resolution_clock::now();
+    last_iteration_time_ =
+        std::chrono::duration<double>(iter_end - iter_start).count();
   }
+
+  if (writeNow)
+    return;
 
   int baseline_wl = computeWireLength();
   cout << "====================================\n";
@@ -1447,75 +1496,105 @@ void GlobalRouter::H_EdgeShifting(Net &net) {
   }
 }
 void GlobalRouter::refineWireLength() {
-
   ScopedTimer timer(__func__);
 
-  //   for (Net &net : this->nets) {
-  //     H_EdgeShifting(net);
-  //     V_EdgeShifting(net);
-  //   }
+  const int MAX_REFINE_ITER = 3;
+  int prev_wl = computeWireLength();
+  last_iteration_time_ = 0.0; // Reset for refine iterations
 
-  struct Cand {
-    int id;
-    int slack;
-  };
-  vector<Cand> cands;
-
-  for (size_t i = 0; i < nets.size(); ++i) {
-    const Net &net = nets[i];
-    if (net.path.size() < 2 || net.pins.size() < 2)
-      continue;
-
-    int hpwl = computeNetHPWL(net);
-    int len = computeNetPathLen(net);
-    int slack = len - hpwl;
-    if (slack > 0) {
-      cands.push_back({static_cast<int>(i), slack});
+  for (int iter = 0; iter < MAX_REFINE_ITER; ++iter) {
+    // Check if we have enough time for next iteration
+    if (shouldStopBeforeNextIteration()) {
+      return;
     }
-  }
 
-  sort(cands.begin(), cands.end(),
-       [](const Cand &a, const Cand &b) { return a.slack > b.slack; });
+    // Track iteration start time
+    auto refine_iter_start = std::chrono::high_resolution_clock::now();
 
-  cout << "candidate size : " << cands.size() << endl;
-  vector<Cand> new_cand;
+    // 每輪重新計算候選（基於當前 slack）
+    struct Cand {
+      int id, slack;
+    };
+    vector<Cand> cands;
 
-  for (const auto &c : cands) {
-    Net &net = nets[c.id];
-
-    vector<pair<int, int>> old_path = net.path;
-    int old_len = computeNetPathLen(net);
-
-    ripUpNet(net);
-
-    bool overflow = monotonicRouting(net, 1);
-    if (!overflow) {
-      int new_len = computeNetPathLen(net);
-      if (new_len < old_len && !wouldOverflowIfAddPath(net, net.path)) {
+    for (size_t i = 0; i < nets.size(); ++i) {
+      const Net &net = nets[i];
+      if (net.path.size() < 2 || net.pins.size() < 2)
         continue;
+      int hpwl = computeNetHPWL(net);
+      int len = computeNetPathLen(net);
+      int slack = len - hpwl;
+      if (slack > 0) {
+        cands.push_back({static_cast<int>(i), slack});
       }
     }
 
-    AStarSearch(net, 1);
+    if (cands.empty())
+      break;
 
-    int new_len = computeNetPathLen(net);
+    // 按 slack 從大到小排序
+    sort(cands.begin(), cands.end(),
+         [](const Cand &a, const Cand &b) { return a.slack > b.slack; });
 
-    if (wouldOverflowIfAddPath(net, net.path) || new_len >= old_len) {
-      net.path = old_path;
-    }
+    cout << "Refine iter " << iter + 1 << ": candidates=" << cands.size();
 
-    const auto &final_path = net.path;
-    for (size_t i = 0; i + 1 < final_path.size(); ++i) {
-      auto [x1, y1] = final_path[i];
-      auto [x2, y2] = final_path[i + 1];
-      if (y1 == y2) {
-        int c = min(x1, x2);
-        horizontal_edges[y1][c].addNet(net.id);
+    int improved = 0;
+
+    for (const auto &c : cands) {
+      Net &net = nets[c.id];
+      vector<pair<int, int>> old_path = net.path;
+      int old_len = computeNetPathLen(net);
+
+      ripUpNet(net);
+
+      // 嘗試 monotonic routing
+      bool overflow = monotonicRouting(net, 1);
+      if (!overflow) {
+        int new_len = computeNetPathLen(net);
+        if (new_len < old_len && !wouldOverflowIfAddPath(net, net.path)) {
+          improved++;
+          continue;
+        }
+      }
+
+      // 嘗試 A* search
+      AStarSearch(net, 1);
+      int new_len = computeNetPathLen(net);
+
+      if (wouldOverflowIfAddPath(net, net.path) || new_len >= old_len) {
+        net.path = old_path;
       } else {
-        int r = min(y1, y2);
-        vertical_edges[r][x1].addNet(net.id);
+        improved++;
+      }
+
+      // 添加 usage
+      const auto &final_path = net.path;
+      for (size_t i = 0; i + 1 < final_path.size(); ++i) {
+        auto [x1, y1] = final_path[i];
+        auto [x2, y2] = final_path[i + 1];
+        if (y1 == y2) {
+          horizontal_edges[y1][min(x1, x2)].addNet(net.id);
+        } else {
+          vertical_edges[min(y1, y2)][x1].addNet(net.id);
+        }
       }
     }
+
+    int curr_wl = computeWireLength();
+    cout << ", improved=" << improved << ", WL: " << prev_wl << " -> "
+         << curr_wl << endl;
+
+    // Update last iteration time
+    auto refine_iter_end = std::chrono::high_resolution_clock::now();
+    last_iteration_time_ =
+        std::chrono::duration<double>(refine_iter_end - refine_iter_start)
+            .count();
+
+    // 無改善則提前結束
+    if (curr_wl >= prev_wl) {
+      break;
+    }
+    prev_wl = curr_wl;
   }
 }
 int main(int argc, char *argv[]) {
@@ -1524,10 +1603,14 @@ int main(int argc, char *argv[]) {
     cerr << "command should be ./hw4 <input file> <output file>" << endl;
   }
 
+  // Record program start time
+  auto program_start_time = std::chrono::high_resolution_clock::now();
+
   string IN_FILE = argv[1];
   string OUT_FILE = argv[2];
 
   GlobalRouter router;
+  router.setStartTime(program_start_time);
   router.parseInput(IN_FILE);
   router.route();
   router.writeFile(OUT_FILE);
